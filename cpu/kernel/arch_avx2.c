@@ -1,0 +1,20 @@
+#if !defined(__AVX2__) || !defined(__AES__)
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,bmi2,lzcnt,aes"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC target("avx2,bmi2,lzcnt,aes")
+#endif
+#endif
+
+#define XELIS_ARCH_FN(name) xelis_avx2_##name
+#define XELIS_HAS_AVX2   1
+#define XELIS_HAS_BMI2   1
+#define XELIS_HAS_AVX512 0
+#define XELIS_HAS_VAES   0
+#define XELIS_FAST_DIV64 0
+
+#include "xelis_v3_core.h"
+
+#if defined(__clang__) && (!defined(__AVX2__) || !defined(__AES__))
+#pragma clang attribute pop
+#endif
