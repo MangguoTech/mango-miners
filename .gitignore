@@ -1,0 +1,34 @@
+# Rust & C/ASM build outputs
+target/
+**/target/
+dist/
+**/dist/
+
+# Profile-guided optimization & debug artifacts
+**/*.profraw
+**/*.profdata
+**/*.pdb
+**/*.exe
+*.patch
+
+# Compiled GPU kernel bundles
+*.prlkb
+*.cubin
+*.ptx
+*.hsaco
+
+# Logs & local environment / secrets
+*.log
+*.log.*
+.env
+.env.*
+*.key
+*.pem
+config.local.toml
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+**/*.rs.bk
