@@ -1,11 +1,13 @@
 //! `xelis-miner-mango` — Pure-Rust control plane + C AVX/Zen5 XelisHashV3 kernel.
 
+mod affinity;
 mod api;
 mod cli;
 mod ffi;
 mod stratum;
 mod target;
 mod worker;
+mod ws_tunnel;
 
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -13,11 +15,12 @@ use std::sync::Arc;
 
 use cli::{parse_args, AutoOr, ParseOutcome};
 use ffi::{arch_display_name, detect_arch, kernel_selftest};
-use stratum::{parse_stratum_endpoint, spawn_stratum_client, SharedMinerState};
+use stratum::{parse_stratum_endpoint, spawn_stratum_client, SharedMinerState, WssTunnelConfig};
 use worker::{resolve_tuning, run_bench_xelis, spawn_workers};
+use ws_tunnel::parse_wss_url;
 
-pub const MINER_VERSION: &str = "0.1.0-mango";
-pub const MINER_USER_AGENT: &str = "xelis-miner-mango/0.1.0-mango";
+pub const MINER_VERSION: &str = "0.2.0-mango";
+pub const MINER_USER_AGENT: &str = "xelis-miner-mango/0.2.0-mango";
 
 fn main() -> ExitCode {
     match run() {
@@ -62,12 +65,19 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // Validate Stratum TLS endpoint BEFORE auto-tuning so invalid URLs fail fast.
+    // Validate Stratum TLS and optional WSS tunnel endpoints BEFORE auto-tuning so invalid URLs fail fast.
     let endpoint = parse_stratum_endpoint(
         &cfg.daemon_address,
         cfg.port,
         cfg.tls_verify_host.as_deref(),
     )?;
+    let wss_tunnel = match cfg.ws_tunnel.as_deref() {
+        Some(url) => Some(WssTunnelConfig {
+            endpoint: parse_wss_url(url)?,
+            token: cfg.ws_token.clone(),
+        }),
+        None => None,
+    };
 
     let (lanes, dispatch) = resolve_tuning(
         cfg.threads,
@@ -96,6 +106,7 @@ fn run() -> Result<ExitCode, String> {
     let report_handle = api::spawn_metrics_reporter(cfg.report_interval_secs, Arc::clone(&shared))?;
     let (submit_tx, stratum_handle) = spawn_stratum_client(
         endpoint,
+        wss_tunnel,
         cfg.wallet,
         worker_name,
         cfg.password,
@@ -107,6 +118,7 @@ fn run() -> Result<ExitCode, String> {
         lanes,
         dispatch,
         cfg.nt_stage1,
+        cfg.no_pin,
         Arc::clone(&shared),
         submit_tx,
     )?;

@@ -17,11 +17,76 @@ use serde_json::{json, Value};
 
 use crate::ffi::XELIS_V3_TEMPLATE_SIZE;
 use crate::target::{format_nonce_le_hex, hex_decode_into, target_from_difficulty};
+use crate::ws_tunnel::{
+    build_wss_tls_config, connect_wss_tunnel, TimeoutControl, WsByteStream, WssEndpoint,
+};
 
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const JOB_TIMEOUT_SECS: u64 = 90;
+const WS_PING_INTERVAL_SECS: u64 = 30;
 const MAX_PACKET_BUFFER: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct WssTunnelConfig {
+    pub endpoint: WssEndpoint,
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for WssTunnelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WssTunnelConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+enum TransportStream {
+    Direct(TcpStream),
+    Wss(WsByteStream<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.read(buf),
+            Self::Wss(ws) => ws.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.write(buf),
+            Self::Wss(ws) => ws.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(s) => s.flush(),
+            Self::Wss(ws) => ws.flush(),
+        }
+    }
+}
+
+impl TransportStream {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Direct(s) => s.set_read_timeout(dur),
+            Self::Wss(ws) => TimeoutControl::set_read_timeout(ws, dur),
+        }
+    }
+
+    fn send_ws_ping(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(_) => Ok(()),
+            Self::Wss(ws) => ws.send_ping(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StratumEndpoint {
@@ -651,8 +716,8 @@ fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     ))
 }
 
-fn complete_tls_handshake(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+fn complete_tls_handshake<T: Read + Write>(
+    stream: &mut StreamOwned<ClientConnection, T>,
 ) -> Result<(String, String), String> {
     while stream.conn.is_handshaking() {
         stream
@@ -673,8 +738,8 @@ fn complete_tls_handshake(
     Ok((proto, cipher))
 }
 
-fn write_json_line(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+fn write_json_line<T: Read + Write>(
+    stream: &mut StreamOwned<ClientConnection, T>,
     val: &Value,
 ) -> Result<(), String> {
     let mut line = serde_json::to_string(val).map_err(|e| format!("JSON serialize: {e}"))?;
@@ -688,8 +753,8 @@ fn write_json_line(
     Ok(())
 }
 
-fn wait_for_response_id(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+fn wait_for_response_id<T: Read + Write>(
+    stream: &mut StreamOwned<ClientConnection, T>,
     read_buf: &mut Vec<u8>,
     session: &mut StratumSession,
     shared: &SharedMinerState,
@@ -737,6 +802,7 @@ fn wait_for_response_id(
 
 fn run_single_session(
     endpoint: &StratumEndpoint,
+    wss_tunnel: Option<(&WssTunnelConfig, &Arc<ClientConfig>)>,
     wallet: &str,
     worker: &str,
     password: &str,
@@ -745,15 +811,38 @@ fn run_single_session(
     submit_rx: &Receiver<ShareSubmission>,
 ) -> Result<(), String> {
     let server_name = server_name_for_host(&endpoint.verify_host)?;
-    let tcp = connect_direct_tcp(&endpoint.host, endpoint.port)?;
+    let (transport, via_wss) = match wss_tunnel {
+        Some((wss_cfg, wss_tls_cfg)) => {
+            let ws = connect_wss_tunnel(
+                &wss_cfg.endpoint,
+                wss_cfg.token.as_deref(),
+                wss_tls_cfg,
+            )?;
+            println!(
+                "[WSS] Tunnel connected {} (token={}, verified=true)",
+                wss_cfg.endpoint.display_url(),
+                wss_cfg.token.is_some()
+            );
+            (TransportStream::Wss(ws), true)
+        }
+        None => {
+            let tcp = connect_direct_tcp(&endpoint.host, endpoint.port)?;
+            (TransportStream::Direct(tcp), false)
+        }
+    };
     let conn = ClientConnection::new(Arc::clone(tls_config), server_name)
         .map_err(|e| format!("[TLS] ClientConnection init failed: {e}"))?;
-    let mut stream = StreamOwned::new(conn, tcp);
+    let mut stream = StreamOwned::new(conn, transport);
 
     let (proto, cipher) = complete_tls_handshake(&mut stream)?;
     println!(
-        "[TLS] Connected {}:{} ({} {} sni=\"\" verify_host=\"{}\" verified=true)",
-        endpoint.host, endpoint.port, proto, cipher, endpoint.verify_host
+        "[TLS] Connected {}:{} ({}{} {} sni=\"\" verify_host=\"{}\" verified=true)",
+        endpoint.host,
+        endpoint.port,
+        if via_wss { "via=wss " } else { "" },
+        proto,
+        cipher,
+        endpoint.verify_host
     );
 
     let mut session = StratumSession::new(
@@ -776,6 +865,7 @@ fn run_single_session(
     wait_for_response_id(&mut stream, &mut read_buf, &mut session, shared, AUTHORIZE_ID)?;
 
     session.last_job_at = Instant::now();
+    let mut last_ws_ping = Instant::now();
 
     // Short read timeout so outbound shares flush within <= 50ms on a single TLS owner thread.
     let _ = stream
@@ -787,6 +877,14 @@ fn run_single_session(
         while let Ok(sub) = submit_rx.try_recv() {
             let msg = session.next_submit_json(&sub);
             write_json_line(&mut stream, &msg)?;
+        }
+
+        if via_wss && last_ws_ping.elapsed() >= Duration::from_secs(WS_PING_INTERVAL_SECS) {
+            stream
+                .sock
+                .send_ws_ping()
+                .map_err(|e| format!("[WSS] Keepalive ping failed: {e}"))?;
+            last_ws_ping = Instant::now();
         }
 
         if session.last_job_at.elapsed().as_secs() > JOB_TIMEOUT_SECS {
@@ -829,12 +927,18 @@ fn run_single_session(
 /// Spawns the background Stratum TLS client thread and returns the share submission channel.
 pub fn spawn_stratum_client(
     endpoint: StratumEndpoint,
+    wss_tunnel: Option<WssTunnelConfig>,
     wallet: String,
     worker: String,
     password: String,
     shared: Arc<SharedMinerState>,
 ) -> Result<(Sender<ShareSubmission>, std::thread::JoinHandle<()>), String> {
     let tls_config = build_tls_config(&[])?;
+    let wss_tls_config = if wss_tunnel.is_some() {
+        Some(build_wss_tls_config(&[])?)
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::channel::<ShareSubmission>();
 
     let handle = std::thread::Builder::new()
@@ -843,8 +947,13 @@ pub fn spawn_stratum_client(
             let mut backoff_secs = 2u64;
             while !shared.abort.load(Ordering::Relaxed) {
                 let session_start = Instant::now();
+                let wss_ref = match (&wss_tunnel, &wss_tls_config) {
+                    (Some(cfg), Some(tls)) => Some((cfg, tls)),
+                    _ => None,
+                };
                 match run_single_session(
                     &endpoint,
+                    wss_ref,
                     &wallet,
                     &worker,
                     &password,

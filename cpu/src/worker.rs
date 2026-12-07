@@ -2,9 +2,11 @@
 
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
+
+use crate::affinity::{discover_ordered_cpus, pin_current_thread};
 
 use crate::cli::AutoOr;
 use crate::ffi::{
@@ -339,6 +341,7 @@ pub fn spawn_workers(
     lanes: usize,
     dispatch: XelisDispatch,
     nt_stage1: bool,
+    no_pin: bool,
     shared: Arc<SharedMinerState>,
     submit_tx: Sender<ShareSubmission>,
 ) -> Result<Vec<std::thread::JoinHandle<()>>, String> {
@@ -356,17 +359,45 @@ pub fn spawn_workers(
         arch_display_name(arch)
     );
 
+    let ordered_cpus = if no_pin {
+        println!("[CPU] Worker thread pinning disabled (--no-pin)");
+        None
+    } else {
+        match discover_ordered_cpus() {
+            Ok(cpus) if !cpus.is_empty() => Some(cpus),
+            Ok(_) => {
+                eprintln!("[CPU] Warning: empty allowed CPU list; continuing unpinned");
+                None
+            }
+            Err(e) => {
+                eprintln!("[CPU] Warning: CPU affinity discovery failed ({e}); continuing unpinned");
+                None
+            }
+        }
+    };
+
+    let (pin_tx, pin_rx) = mpsc::channel::<(usize, Result<usize, String>)>();
     let mut handles = Vec::with_capacity(threads);
     let nt_flag: c_int = if nt_stage1 { 1 } else { 0 };
 
     for tid_idx in 0..threads {
         let tid = tid_idx + 1;
+        let target_cpu = ordered_cpus
+            .as_ref()
+            .map(|cpus| cpus[tid_idx % cpus.len()]);
+        let pin_report_tx = pin_tx.clone();
         let thread_pads = ScratchpadSlab::thread_pads(&slab, tid_idx * lanes, lanes)?;
         let s = Arc::clone(&shared);
         let tx = submit_tx.clone();
         let h = std::thread::Builder::new()
             .name(format!("worker-{tid}"))
             .spawn(move || {
+                if let Some(cpu_id) = target_cpu {
+                    let res = pin_current_thread(cpu_id).map(|()| cpu_id);
+                    let _ = pin_report_tx.send((tid, res));
+                }
+                drop(pin_report_tx);
+
                 let mut inputs = [[0u8; XELIS_V3_TEMPLATE_SIZE]; XELIS_V3_MAX_LANES];
                 let mut hashes = [[0u8; XELIS_V3_HASH_SIZE]; XELIS_V3_MAX_LANES];
                 let mut local_seq = 0u64;
@@ -460,6 +491,27 @@ pub fn spawn_workers(
             })
             .map_err(|e| format!("failed to spawn worker-{tid}: {e}"))?;
         handles.push(h);
+    }
+    drop(pin_tx);
+
+    if ordered_cpus.is_some() {
+        let mut pinned: Vec<Option<usize>> = vec![None; threads];
+        for (tid, res) in pin_rx {
+            match res {
+                Ok(cpu_id) => {
+                    if let Some(slot) = pinned.get_mut(tid.saturating_sub(1)) {
+                        *slot = Some(cpu_id);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[CPU] Warning: failed to pin worker-{tid} ({e}); continuing unpinned");
+                }
+            }
+        }
+        let ok_cpus: Vec<usize> = pinned.into_iter().flatten().collect();
+        if !ok_cpus.is_empty() {
+            println!("[CPU] Pinned worker threads to physical-first CPUs: {ok_cpus:?}");
+        }
     }
 
     Ok(handles)

@@ -1,5 +1,7 @@
 //! Zero-bloat CLI parser compatible with `tnn-miner-mango` systemd/supervisord flags.
 
+use std::fmt;
+
 use crate::ffi::{XelisArch, XelisDispatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,15 +10,18 @@ pub enum AutoOr<T> {
     Fixed(T),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CliConfig {
     pub daemon_address: String,
     pub port: Option<u16>,
     pub tls_verify_host: Option<String>,
+    pub ws_tunnel: Option<String>,
+    pub ws_token: Option<String>,
     pub wallet: String,
     pub worker: Option<String>,
     pub password: String,
     pub threads: usize,
+    pub no_pin: bool,
     pub lanes: AutoOr<usize>,
     pub dispatch: AutoOr<XelisDispatch>,
     pub arch: AutoOr<XelisArch>,
@@ -28,6 +33,31 @@ pub struct CliConfig {
     pub bench_xelis_secs: Option<u64>,
 }
 
+impl fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("daemon_address", &self.daemon_address)
+            .field("port", &self.port)
+            .field("tls_verify_host", &self.tls_verify_host)
+            .field("ws_tunnel", &self.ws_tunnel)
+            .field("ws_token", &self.ws_token.as_ref().map(|_| "<redacted>"))
+            .field("wallet", &self.wallet)
+            .field("worker", &self.worker)
+            .field("threads", &self.threads)
+            .field("no_pin", &self.no_pin)
+            .field("lanes", &self.lanes)
+            .field("dispatch", &self.dispatch)
+            .field("arch", &self.arch)
+            .field("nt_stage1", &self.nt_stage1)
+            .field("api_bind", &self.api_bind)
+            .field("api_port", &self.api_port)
+            .field("report_interval_secs", &self.report_interval_secs)
+            .field("test_xelis", &self.test_xelis)
+            .field("bench_xelis_secs", &self.bench_xelis_secs)
+            .finish()
+    }
+}
+
 impl Default for CliConfig {
     fn default() -> Self {
         let threads = std::thread::available_parallelism()
@@ -37,10 +67,13 @@ impl Default for CliConfig {
             daemon_address: String::new(),
             port: None,
             tls_verify_host: None,
+            ws_tunnel: None,
+            ws_token: None,
             wallet: String::new(),
             worker: None,
             password: "x".to_string(),
             threads,
+            no_pin: false,
             lanes: AutoOr::Auto,
             dispatch: AutoOr::Auto,
             arch: AutoOr::Auto,
@@ -66,10 +99,14 @@ pub fn print_help() {
            --daemon-address <URL>          Pool URL (stratum+ssl://host[:port] or stratum+tls://host[:port])\n\
            --port <PORT>                   Pool port (overrides or supplies port for --daemon-address)\n\
            --tls-verify-host <HOST>        Expected certificate SAN hostname (required for IP pool hosts)\n\
+           --ws-tunnel <WSS_URL>           Tunnel inner Stratum TLS inside an RFC6455 WSS stream\n\
+           --ws-token <TOKEN>              Optional X-Stream-Token header for --ws-tunnel\n\
+           --ws-token-file <PATH>          Read X-Stream-Token from file (trimmed)\n\
            --wallet <WALLET>               Wallet or Kryptex krx.../worker string\n\
            --worker <NAME>                 Optional worker name (for non-krx wallets)\n\
            --password <PASS>               Pool password (default: x)\n\
            --threads <N>                   Mining thread count (default: CPU count)\n\
+           --no-pin                        Disable physical-core-first worker thread pinning\n\
            --lanes <auto|1|2|3|4>          SIMD batch lanes per thread (default: auto)\n\
            --dispatch <auto|goto|outlined|branchless> Stage-3 kernel dispatch mode (default: auto)\n\
            --arch <auto|sse4|avx2|skx|icelake|zen4|zen5> ISA kernel override (default: auto)\n\
@@ -86,6 +123,7 @@ pub fn print_help() {
     );
 }
 
+#[derive(Debug)]
 pub enum ParseOutcome {
     Run(CliConfig),
     ExitZero,
@@ -97,6 +135,8 @@ where
 {
     let raw: Vec<String> = args.into_iter().collect();
     let mut cfg = CliConfig::default();
+    let mut ws_token_inline: Option<String> = None;
+    let mut ws_token_file: Option<String> = None;
     let mut i = 0usize;
 
     while i < raw.len() {
@@ -129,8 +169,34 @@ where
             "--nt-stage1" => {
                 cfg.nt_stage1 = true;
             }
+            "--no-pin" => {
+                cfg.no_pin = true;
+            }
             "--daemon-address" => {
                 cfg.daemon_address = next_val(&mut i, inline_val, "--daemon-address")?;
+            }
+            "--ws-tunnel" => {
+                let v = next_val(&mut i, inline_val, "--ws-tunnel")?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--ws-tunnel cannot be empty".to_string());
+                }
+                cfg.ws_tunnel = Some(trimmed.to_string());
+            }
+            "--ws-token" => {
+                let v = next_val(&mut i, inline_val, "--ws-token")?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--ws-token cannot be empty".to_string());
+                }
+                ws_token_inline = Some(trimmed.to_string());
+            }
+            "--ws-token-file" => {
+                let path = next_val(&mut i, inline_val, "--ws-token-file")?;
+                if path.trim().is_empty() {
+                    return Err("--ws-token-file path cannot be empty".to_string());
+                }
+                ws_token_file = Some(path);
             }
             "--port" => {
                 let v = next_val(&mut i, inline_val, "--port")?;
@@ -247,6 +313,23 @@ where
         i += 1;
     }
 
+    if ws_token_inline.is_some() && ws_token_file.is_some() {
+        return Err("cannot specify both --ws-token and --ws-token-file".to_string());
+    }
+    cfg.ws_token = if let Some(tok) = ws_token_inline {
+        Some(tok)
+    } else if let Some(path) = ws_token_file {
+        let contents = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read --ws-token-file '{path}': {e}"))?;
+        let trimmed = contents.trim();
+        if trimmed.is_empty() {
+            return Err(format!("--ws-token-file '{path}' is empty"));
+        }
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+
     if !cfg.test_xelis && cfg.bench_xelis_secs.is_none() {
         if cfg.daemon_address.is_empty() {
             return Err("missing required --daemon-address".to_string());
@@ -342,5 +425,66 @@ mod tests {
             zen4_outlined.dispatch,
             AutoOr::Fixed(XelisDispatch::Outlined)
         );
+    }
+
+    #[test]
+    fn parses_wss_tunnel_token_file_and_no_pin_and_redacts_debug() {
+        let token_path = std::env::temp_dir().join(format!(
+            "xelis_miner_mango_test_token_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&token_path, "  super-secret-token-value\r\n").unwrap();
+
+        let ParseOutcome::Run(cfg) = parse_args(
+            [
+                "--daemon-address",
+                "stratum+ssl://203.0.113.10:8019",
+                "--tls-verify-host",
+                "xel.kryptex.network",
+                "--ws-tunnel",
+                "wss://tunnel.example.com/xelis",
+                "--ws-token-file",
+                token_path.to_str().unwrap(),
+                "--wallet",
+                "krxABC/node1",
+                "--no-pin",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        else {
+            let _ = std::fs::remove_file(&token_path);
+            panic!("expected Run");
+        };
+        let _ = std::fs::remove_file(&token_path);
+
+        assert_eq!(
+            cfg.ws_tunnel.as_deref(),
+            Some("wss://tunnel.example.com/xelis")
+        );
+        assert_eq!(cfg.ws_token.as_deref(), Some("super-secret-token-value"));
+        assert!(cfg.no_pin);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-token-value"));
+        assert!(dbg.contains("<redacted>"));
+
+        // Reject simultaneous --ws-token and --ws-token-file
+        let err = parse_args(
+            [
+                "--daemon-address",
+                "stratum+ssl://xel.kryptex.network:8019",
+                "--wallet",
+                "krxABC/node1",
+                "--ws-token",
+                "tok1",
+                "--ws-token-file",
+                "some.txt",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap_err();
+        assert!(err.contains("--ws-token"));
     }
 }

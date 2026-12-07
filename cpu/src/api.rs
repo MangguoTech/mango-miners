@@ -271,7 +271,7 @@ mod tests {
         shared.set_hashrates(12345.5, 12000.0);
 
         let v = build_status_json(&shared);
-        assert_eq!(v["miner"], "xelis-miner-mango/0.1.0-mango");
+        assert_eq!(v["miner"], "xelis-miner-mango/0.2.0-mango");
         assert_eq!(v["total_cpu_workers"], 16);
         assert_eq!(v["total_gpu_workers"], 0);
         assert_eq!(v["total_workers"], 16);
@@ -333,7 +333,7 @@ mod tests {
         assert!(r2.starts_with("HTTP/1.1 200 OK"));
         let (_, body) = r2.split_once("\r\n\r\n").unwrap();
         let parsed: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed["miner"], "xelis-miner-mango/0.1.0-mango");
+        assert_eq!(parsed["miner"], "xelis-miner-mango/0.2.0-mango");
         assert_eq!(parsed["algorithms"][0]["name"], "XelisHashV3");
 
         srv.join().unwrap();
