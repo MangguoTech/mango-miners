@@ -31,3 +31,18 @@ cargo test -p tominer-stratum --test net_doh_socks5
 ```
 
 > Release cross-builds on Linux (`Debian clang 19` + 2-stage PGO for `x86_64-unknown-linux-musl` static-pie ELF and `x86_64-pc-windows-gnu` static PE32+) are built per subproject without embedding any proprietary credentials or pool endpoints.
+
+## Prebuilt Releases
+
+Signed-off static builds and offline CUDA compute kernel bundles are published on the [Latest GitHub Release](https://github.com/MangguoTech/mango-miners/releases/latest):
+
+- `xelis-miner-mango-linux-amd64` (`v0.2.0-mango`, static musl Linux ELF)
+- `xelis-miner-mango-windows-amd64.exe` (`v0.2.0-mango`, static Windows PE32+)
+- `tominer-mango-windows-amd64.exe` (`v1.1.2-mango`, Windows x64 GPU miner)
+- `tominer-cuda-sm86.prlkb` (Hybrid CUDA `12.3` native `sm_86` CUBIN + portable PTX kernel bundle — recommended for RTX 30xx Ampere GPUs)
+- `tominer-cuda.prlkb` (Portable PTX CUDA kernel bundle for broader NVIDIA GPU support)
+- `SHA256SUMS.txt` (verify integrity with `sha256sum -c SHA256SUMS.txt` or `Get-FileHash`)
+
+## License
+
+Licensed under the [MIT License](LICENSE). `gpu/` derives from [`tomprl/tominer`](https://github.com/tomprl/tominer) and retains upstream MIT copyright in [`gpu/LICENSE`](gpu/LICENSE).
