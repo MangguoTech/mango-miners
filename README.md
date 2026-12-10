@@ -49,6 +49,8 @@ Signed-off static builds and offline CUDA compute kernel bundles are published o
 
 - `xelis-miner-mango-linux-amd64` (`v0.2.0-mango`, static musl Linux ELF)
 - `xelis-miner-mango-windows-amd64.exe` (`v0.2.0-mango`, static Windows PE32+)
+- `xmr-miner-mango-linux-amd64` (`v0.2.0-mango`, portable glibc `>= 2.31` static-C++ Linux ELF)
+- `xmr-miner-mango-windows-amd64.exe` (`v0.2.0-mango`, static Windows PE32+)
 - `tominer-mango-windows-amd64.exe` (`v1.1.2-mango`, Windows x64 GPU miner)
 - `tominer-cuda-sm86.prlkb` (Hybrid CUDA `12.3` native `sm_86` CUBIN + portable PTX kernel bundle — recommended for RTX 30xx Ampere GPUs)
 - `tominer-cuda.prlkb` (Portable PTX CUDA kernel bundle for broader NVIDIA GPU support)
