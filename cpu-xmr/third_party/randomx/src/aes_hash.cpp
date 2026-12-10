@@ -27,7 +27,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "soft_aes.h"
+#include "cpu.hpp"
 #include <cassert>
+
+extern "C" {
+	void hashAes1Rx4_vaes(const void* input, size_t inputSize, void* hash);
+	void fillAes1Rx4_vaes(void* state, size_t outputSize, void* buffer);
+	void fillAes4Rx4_vaes(void* state, size_t outputSize, void* buffer);
+	void hashAndFillAes1Rx4_vaes(void* scratchpad, size_t scratchpadSize, void* hash, void* fill_state);
+}
+
+static inline bool useVaesFastPath() {
+	static const bool v = randomx::Cpu().hasVaes();
+	return v;
+}
 
 //NOTE: The functions below were tuned for maximum performance
 //and are not cryptographically secure outside of the scope of RandomX.
@@ -59,6 +72,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 template<bool softAes>
 void hashAes1Rx4(const void *input, size_t inputSize, void *hash) {
+	if (!softAes && useVaesFastPath()) {
+		hashAes1Rx4_vaes(input, inputSize, hash);
+		return;
+	}
 	assert(inputSize % 64 == 0);
 	const uint8_t* inptr = (uint8_t*)input;
 	const uint8_t* inputEnd = inptr + inputSize;
@@ -131,6 +148,10 @@ template void hashAes1Rx4<true>(const void *input, size_t inputSize, void *hash)
 */
 template<bool softAes>
 void fillAes1Rx4(void *state, size_t outputSize, void *buffer) {
+	if (!softAes && useVaesFastPath()) {
+		fillAes1Rx4_vaes(state, outputSize, buffer);
+		return;
+	}
 	assert(outputSize % 64 == 0);
 	const uint8_t* outptr = (uint8_t*)buffer;
 	const uint8_t* outputEnd = outptr + outputSize;
@@ -186,6 +207,10 @@ template void fillAes1Rx4<false>(void *state, size_t outputSize, void *buffer);
 
 template<bool softAes>
 void fillAes4Rx4(void *state, size_t outputSize, void *buffer) {
+	if (!softAes && useVaesFastPath()) {
+		fillAes4Rx4_vaes(state, outputSize, buffer);
+		return;
+	}
 	assert(outputSize % 64 == 0);
 	const uint8_t* outptr = (uint8_t*)buffer;
 	const uint8_t* outputEnd = outptr + outputSize;
@@ -242,6 +267,10 @@ template void fillAes4Rx4<false>(void *state, size_t outputSize, void *buffer);
 
 template<bool softAes>
 void hashAndFillAes1Rx4(void *scratchpad, size_t scratchpadSize, void *hash, void* fill_state) {
+	if (!softAes && useVaesFastPath()) {
+		hashAndFillAes1Rx4_vaes(scratchpad, scratchpadSize, hash, fill_state);
+		return;
+	}
 	uint8_t* scratchpadPtr = (uint8_t*)scratchpad;
 	const uint8_t* scratchpadEnd = scratchpadPtr + scratchpadSize;
 
@@ -266,6 +295,43 @@ void hashAndFillAes1Rx4(void *scratchpad, size_t scratchpadSize, void *hash, voi
 	scratchpadEnd -= PREFETCH_DISTANCE;
 
 	for (int i = 0; i < 2; ++i) {
+		while (!softAes && scratchpadPtr + 128 <= scratchpadEnd) {
+			hash_state0 = aesenc<false>(hash_state0, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 0));
+			hash_state1 = aesdec<false>(hash_state1, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 1));
+			hash_state2 = aesenc<false>(hash_state2, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 2));
+			hash_state3 = aesdec<false>(hash_state3, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 3));
+
+			fill_state0 = aesdec<false>(fill_state0, key0);
+			fill_state1 = aesenc<false>(fill_state1, key1);
+			fill_state2 = aesdec<false>(fill_state2, key2);
+			fill_state3 = aesenc<false>(fill_state3, key3);
+
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 0, fill_state0);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 1, fill_state1);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 2, fill_state2);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 3, fill_state3);
+
+			hash_state0 = aesenc<false>(hash_state0, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 4));
+			hash_state1 = aesdec<false>(hash_state1, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 5));
+			hash_state2 = aesenc<false>(hash_state2, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 6));
+			hash_state3 = aesdec<false>(hash_state3, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 7));
+
+			fill_state0 = aesdec<false>(fill_state0, key0);
+			fill_state1 = aesenc<false>(fill_state1, key1);
+			fill_state2 = aesdec<false>(fill_state2, key2);
+			fill_state3 = aesenc<false>(fill_state3, key3);
+
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 4, fill_state0);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 5, fill_state1);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 6, fill_state2);
+			rx_store_vec_i128((rx_vec_i128*)scratchpadPtr + 7, fill_state3);
+
+			rx_prefetch_t0(prefetchPtr);
+			rx_prefetch_t0(prefetchPtr + 64);
+
+			scratchpadPtr += 128;
+			prefetchPtr += 128;
+		}
 		//process 64 bytes at a time in 4 lanes
 		while (scratchpadPtr < scratchpadEnd) {
 			hash_state0 = aesenc<softAes>(hash_state0, rx_load_vec_i128((rx_vec_i128*)scratchpadPtr + 0));

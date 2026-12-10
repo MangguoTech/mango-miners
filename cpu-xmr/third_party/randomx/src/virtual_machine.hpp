@@ -43,6 +43,7 @@ public:
 	virtual void setCache(randomx_cache* cache) { }
 	virtual void initScratchpad(void* seed) = 0;
 	virtual void run(void* seed) = 0;
+	virtual void profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs);
 	void resetRoundingMode();
 	randomx::RegisterFile *getRegisterFile() {
 		return &reg;

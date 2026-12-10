@@ -169,8 +169,12 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use super::order_cpus_physical_first;
     use std::ffi::c_void;
     use std::io;
+
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
@@ -181,6 +185,69 @@ mod platform {
             lp_system_affinity_mask: *mut usize,
         ) -> i32;
         fn SetThreadAffinityMask(h_thread: *mut c_void, dw_thread_affinity_mask: usize) -> usize;
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn discover_core_sibling_groups() -> Vec<Vec<usize>> {
+        let mut len: u32 = 0;
+        let _ = unsafe {
+            GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+        };
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if len == 0 || err != ERROR_INSUFFICIENT_BUFFER {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX (x64):
+        //   +0: DWORD Relationship
+        //   +4: DWORD Size
+        //   +8: PROCESSOR_RELATIONSHIP {
+        //         BYTE Flags, EfficiencyClass, Reserved[20], WORD GroupCount;
+        //         GROUP_AFFINITY GroupMask[GroupCount]; // sizeof(GROUP_AFFINITY) == 16 on x64
+        //       }
+        // GroupMask[0] starts at offset 8 + 24 = 32; first 8 bytes are KAFFINITY Mask, +8 WORD Group.
+        let mut groups = Vec::new();
+        let mut offset = 0usize;
+        let limit = (len as usize).min(buf.len());
+        while offset + 8 <= limit {
+            let rel = u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
+            let size = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            if size < 8 || offset + size > limit {
+                break;
+            }
+            if rel == RELATION_PROCESSOR_CORE && size >= 48 {
+                let group_count = u16::from_ne_bytes(buf[offset + 30..offset + 32].try_into().unwrap()) as usize;
+                if group_count >= 1 && offset + 32 + 16 <= offset + size {
+                    let mask = usize::from_ne_bytes(buf[offset + 32..offset + 32 + std::mem::size_of::<usize>()].try_into().unwrap());
+                    let cpu_group = u16::from_ne_bytes(buf[offset + 40..offset + 42].try_into().unwrap());
+                    if cpu_group == 0 && mask != 0 {
+                        let cpus: Vec<usize> = (0..usize::BITS as usize)
+                            .filter(|&bit| (mask & (1usize << bit)) != 0)
+                            .collect();
+                        if !cpus.is_empty() {
+                            groups.push(cpus);
+                        }
+                    }
+                }
+            }
+            offset += size;
+        }
+        groups
     }
 
     pub fn discover_ordered_cpus() -> Result<Vec<usize>, String> {
@@ -201,7 +268,18 @@ mod platform {
         if allowed.is_empty() {
             return Err("GetProcessAffinityMask returned empty mask".to_string());
         }
-        Ok(allowed)
+
+        let groups = discover_core_sibling_groups();
+        if groups.is_empty() {
+            return Ok(allowed);
+        }
+        Ok(order_cpus_physical_first(&allowed, |cpu| {
+            groups
+                .iter()
+                .find(|g| g.contains(&cpu))
+                .cloned()
+                .unwrap_or_else(|| vec![cpu])
+        }))
     }
 
     pub fn pin_current_thread(cpu_id: usize) -> Result<(), String> {

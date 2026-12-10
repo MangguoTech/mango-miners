@@ -26,6 +26,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+#include <chrono>
 #include "vm_compiled.hpp"
 #include "common.hpp"
 
@@ -59,6 +60,26 @@ namespace randomx {
 		}
 		mem.memory = datasetPtr->memory + datasetOffset;
 		execute();
+	}
+
+	template<class Allocator, bool softAes, bool secureJit>
+	void CompiledVm<Allocator, softAes, secureJit>::profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs) {
+		auto t0 = std::chrono::steady_clock::now();
+		VmBase<Allocator, softAes>::generateProgram(seed);
+		randomx_vm::initialize();
+		if (secureJit) {
+			compiler.enableWriting();
+		}
+		compiler.generateProgram(program, config);
+		if (secureJit) {
+			compiler.enableExecution();
+		}
+		mem.memory = datasetPtr->memory + datasetOffset;
+		auto t1 = std::chrono::steady_clock::now();
+		execute();
+		auto t2 = std::chrono::steady_clock::now();
+		*compileNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+		*execNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
 	}
 
 	template<class Allocator, bool softAes, bool secureJit>

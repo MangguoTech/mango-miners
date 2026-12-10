@@ -67,10 +67,11 @@ namespace randomx {
 		void enableAll();
 	private:
 		static InstructionGeneratorX86 engine[256];
-		std::vector<int32_t> instructionOffsets;
+		int32_t instructionOffsets[RANDOMX_PROGRAM_SIZE];
 		int registerUsage[RegistersCount];
 		uint8_t* code;
 		int32_t codePos;
+		bool hasBmi2;
 
 		void generateProgramPrologue(Program&, ProgramConfiguration&);
 		void generateProgramEpilogue(Program&, ProgramConfiguration&);

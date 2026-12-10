@@ -29,6 +29,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cstring>
 #include <iomanip>
 #include <stdexcept>
+#include <chrono>
 #include "virtual_machine.hpp"
 #include "common.hpp"
 #include "aes_hash.hpp"
@@ -42,6 +43,14 @@ randomx_vm::~randomx_vm() {
 
 void randomx_vm::resetRoundingMode() {
 	rx_reset_float_state();
+}
+
+void randomx_vm::profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs) {
+	auto t0 = std::chrono::steady_clock::now();
+	run(seed);
+	auto t1 = std::chrono::steady_clock::now();
+	*compileNs = 0;
+	*execNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
 }
 
 namespace randomx {

@@ -275,7 +275,7 @@ mod tests {
         shared.set_hashrates(2450.5, 2400.0);
 
         let v = build_status_json(&shared);
-        assert_eq!(v["miner"], "xmr-miner-mango/0.1.0-mango");
+        assert_eq!(v["miner"], "xmr-miner-mango/0.2.0-mango");
         assert_eq!(v["algorithms"][0]["name"], "RandomX");
         assert_eq!(v["algorithms"][0]["hashrate"]["1min"], 2450.5);
         assert_eq!(v["algorithms"][0]["hashrate"]["1hr"], 2400.0);

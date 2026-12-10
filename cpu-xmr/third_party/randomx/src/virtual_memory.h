@@ -41,7 +41,11 @@ void setPagesRW(void*, size_t);
 void setPagesRX(void*, size_t);
 void setPagesRWX(void*, size_t);
 void* allocLargePagesMemory(size_t);
+void* allocAlignedVirtualMemory(size_t);
+void freeAlignedVirtualMemory(void*, size_t);
 void freePagedMemory(void*, size_t);
+void rx_set_thp_enabled(int enabled);
+const char* rx_lookup_memory_tier(const void* ptr);
 
 #ifdef __cplusplus
 }

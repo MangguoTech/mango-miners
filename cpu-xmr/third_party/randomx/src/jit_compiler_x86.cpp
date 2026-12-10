@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "program.hpp"
 #include "reciprocal.h"
 #include "virtual_memory.h"
+#include "cpu.hpp"
 
 namespace randomx {
 	/*
@@ -185,6 +186,15 @@ namespace randomx {
 	static const uint8_t SQRTPD[] = { 0x66, 0x0f, 0x51 };
 	static const uint8_t AND_OR_MOV_LDMXCSR[] = { 0x25, 0x00, 0x60, 0x00, 0x00, 0x0D, 0xC0, 0x9F, 0x00, 0x00, 0x50, 0x0F, 0xAE, 0x14, 0x24, 0x58 };
 	static const uint8_t ROL_RAX[] = { 0x48, 0xc1, 0xc0 };
+	static const uint8_t ROR_RAX[] = { 0x48, 0xc1, 0xc8 };
+	static const uint8_t AND_EAX_3[] = { 0x83, 0xe0, 0x03 };
+	static const uint8_t LEA_RCX_RIP[] = { 0x48, 0x8d, 0x0d };
+	static const uint8_t LDMXCSR_RCX_RAX4[] = { 0x0f, 0xae, 0x14, 0x81 };
+	static const uint8_t REX_83[] = { 0x49, 0x83 };
+	static const uint8_t MOV_RDX_RR[] = { 0x49, 0x8b };
+	static const uint8_t VEX_MULX_RR[] = { 0xc4, 0x42, 0xfb, 0xf6 };
+	static const uint8_t VEX_MULX_RM[] = { 0xc4, 0x62, 0xfb, 0xf6 };
+	static const uint8_t VEX_RORX_RR[] = { 0xc4, 0x43, 0xfb, 0xf0 };
 	static const uint8_t XOR_ECX_ECX[] = { 0x33, 0xC9 };
 	static const uint8_t REX_CMP_R32I[] = { 0x41, 0x81 };
 	static const uint8_t REX_CMP_M32I[] = { 0x81, 0x3c, 0x06 };
@@ -224,6 +234,8 @@ namespace randomx {
 	}
 
 	JitCompilerX86::JitCompilerX86() {
+		Cpu cpu;
+		hasBmi2 = cpu.hasBmi2();
 		code = (uint8_t*)allocMemoryPages(CodeSize);
 		if (code == nullptr)
 			throw std::runtime_error("allocMemoryPages");
@@ -302,7 +314,6 @@ namespace randomx {
 	}
 
 	void JitCompilerX86::generateProgramPrologue(Program& prog, ProgramConfiguration& pcfg) {
-		instructionOffsets.clear();
 		for (unsigned i = 0; i < RegistersCount; ++i) {
 			registerUsage[i] = -1;
 		}
@@ -339,7 +350,7 @@ namespace randomx {
 	}
 
 	void JitCompilerX86::generateCode(Instruction& instr, int i) {
-		instructionOffsets.push_back(codePos);
+		instructionOffsets[i] = codePos;
 		auto generator = engine[instr.opcode];
 		(this->*generator)(instr, i);
 	}
@@ -365,9 +376,15 @@ namespace randomx {
 			emitByte(0xc0 + 8 * instr.dst + instr.src);
 			break;
 		case randomx::SuperscalarInstructionType::IROR_C:
-			emit(REX_ROT_I8);
-			emitByte(0xc8 + instr.dst);
-			emitByte(instr.getImm32() & 63);
+			if (hasBmi2) {
+				emit(VEX_RORX_RR);
+				emitByte(0xc0 + 9 * instr.dst);
+				emitByte(instr.getImm32() & 63);
+			} else {
+				emit(REX_ROT_I8);
+				emitByte(0xc8 + instr.dst);
+				emitByte(instr.getImm32() & 63);
+			}
 			break;
 		case randomx::SuperscalarInstructionType::IADD_C7:
 			emit(REX_81);
@@ -439,12 +456,18 @@ namespace randomx {
 	}
 
 	void JitCompilerX86::genAddressReg(Instruction& instr, bool rax = true) {
+		int32_t imm = static_cast<int32_t>(instr.getImm32());
+		bool shortDisp = (imm >= -128 && imm <= 127);
 		emit(LEA_32);
-		emitByte(0x80 + instr.src + (rax ? 0 : 8));
+		emitByte((shortDisp ? 0x40 : 0x80) + instr.src + (rax ? 0 : 8));
 		if (instr.src == RegisterNeedsSib) {
 			emitByte(0x24);
 		}
-		emit32(instr.getImm32());
+		if (shortDisp) {
+			emitByte(static_cast<uint8_t>(static_cast<int8_t>(imm)));
+		} else {
+			emit32(instr.getImm32());
+		}
 		if (rax)
 			emitByte(AND_EAX_I);
 		else
@@ -453,12 +476,18 @@ namespace randomx {
 	}
 
 	void JitCompilerX86::genAddressRegDst(Instruction& instr) {
+		int32_t imm = static_cast<int32_t>(instr.getImm32());
+		bool shortDisp = (imm >= -128 && imm <= 127);
 		emit(LEA_32);
-		emitByte(0x80 + instr.dst);
+		emitByte((shortDisp ? 0x40 : 0x80) + instr.dst);
 		if (instr.dst == RegisterNeedsSib) {
 			emitByte(0x24);
 		}
-		emit32(instr.getImm32());
+		if (shortDisp) {
+			emitByte(static_cast<uint8_t>(static_cast<int8_t>(imm)));
+		} else {
+			emit32(instr.getImm32());
+		}
 		emitByte(AND_EAX_I);
 		if (instr.getModCond() < StoreL3Condition) {
 			emit32(instr.getModMem() ? ScratchpadL1Mask : ScratchpadL2Mask);
@@ -510,9 +539,16 @@ namespace randomx {
 			emitByte(0xc0 + 8 * instr.dst + instr.src);
 		}
 		else {
-			emit(REX_81);
-			emitByte(0xe8 + instr.dst);
-			emit32(instr.getImm32());
+			int32_t imm = static_cast<int32_t>(instr.getImm32());
+			if (imm >= -128 && imm <= 127) {
+				emit(REX_83);
+				emitByte(0xe8 + instr.dst);
+				emitByte(static_cast<uint8_t>(static_cast<int8_t>(imm)));
+			} else {
+				emit(REX_81);
+				emitByte(0xe8 + instr.dst);
+				emit32(instr.getImm32());
+			}
 		}
 	}
 
@@ -561,16 +597,40 @@ namespace randomx {
 
 	void JitCompilerX86::h_IMULH_R(Instruction& instr, int i) {
 		registerUsage[instr.dst] = i;
-		emit(REX_MOV_RR64);
-		emitByte(0xc0 + instr.dst);
-		emit(REX_MUL_R);
-		emitByte(0xe0 + instr.src);
-		emit(REX_MOV_R64R);
-		emitByte(0xc2 + 8 * instr.dst);
+		if (hasBmi2) {
+			emit(MOV_RDX_RR);
+			emitByte(0xd0 + instr.dst);
+			emit(VEX_MULX_RR);
+			emitByte(0xc0 + 8 * instr.dst + instr.src);
+		} else {
+			emit(REX_MOV_RR64);
+			emitByte(0xc0 + instr.dst);
+			emit(REX_MUL_R);
+			emitByte(0xe0 + instr.src);
+			emit(REX_MOV_R64R);
+			emitByte(0xc2 + 8 * instr.dst);
+		}
 	}
 
 	void JitCompilerX86::h_IMULH_M(Instruction& instr, int i) {
 		registerUsage[instr.dst] = i;
+		if (hasBmi2) {
+			if (instr.src != instr.dst) {
+				genAddressReg(instr, false);
+				emit(MOV_RDX_RR);
+				emitByte(0xd0 + instr.dst);
+				emit(VEX_MULX_RM);
+				emitByte(0x04 + 8 * instr.dst);
+				emitByte(0x0e);
+			} else {
+				emit(MOV_RDX_RR);
+				emitByte(0xd0 + instr.dst);
+				emit(VEX_MULX_RM);
+				emitByte(0x86 + 8 * instr.dst);
+				genAddressImm(instr);
+			}
+			return;
+		}
 		if (instr.src != instr.dst) {
 			genAddressReg(instr, false);
 			emit(REX_MOV_RR64);
@@ -641,9 +701,16 @@ namespace randomx {
 			emitByte(0xc0 + 8 * instr.dst + instr.src);
 		}
 		else {
-			emit(REX_XOR_RI);
-			emitByte(0xf0 + instr.dst);
-			emit32(instr.getImm32());
+			int32_t imm = static_cast<int32_t>(instr.getImm32());
+			if (imm >= -128 && imm <= 127) {
+				emit(REX_83);
+				emitByte(0xf0 + instr.dst);
+				emitByte(static_cast<uint8_t>(static_cast<int8_t>(imm)));
+			} else {
+				emit(REX_XOR_RI);
+				emitByte(0xf0 + instr.dst);
+				emit32(instr.getImm32());
+			}
 		}
 	}
 
@@ -669,6 +736,11 @@ namespace randomx {
 			emitByte(0xc8 + instr.src);
 			emit(REX_ROT_CL);
 			emitByte(0xc8 + instr.dst);
+		}
+		else if (hasBmi2) {
+			emit(VEX_RORX_RR);
+			emitByte(0xc0 + 9 * instr.dst);
+			emitByte(instr.getImm32() & 63);
 		}
 		else {
 			emit(REX_ROT_I8);
@@ -768,12 +840,16 @@ namespace randomx {
 	void JitCompilerX86::h_CFROUND(Instruction& instr, int i) {
 		emit(REX_MOV_RR64);
 		emitByte(0xc0 + instr.src);
-		int rotate = (13 - (instr.getImm32() & 63)) & 63;
-		if (rotate != 0) {
-			emit(ROL_RAX);
-			emitByte(rotate);
+		int ror = instr.getImm32() & 63;
+		if (ror != 0) {
+			emit(ROR_RAX);
+			emitByte(ror);
 		}
-		emit(AND_OR_MOV_LDMXCSR);
+		emit(AND_EAX_3);
+		emit(LEA_RCX_RIP);
+		int32_t tableDisp = (prologueSize - 16) - (codePos + 4);
+		emit32(static_cast<uint32_t>(tableDisp));
+		emit(LDMXCSR_RCX_RAX4);
 	}
 
 	void JitCompilerX86::h_CBRANCH(Instruction& instr, int i) {
@@ -789,8 +865,14 @@ namespace randomx {
 		emit(REX_TEST);
 		emitByte(0xc0 + reg);
 		emit32(ConditionMask << shift);
-		emit(JZ);
-		emit32(instructionOffsets[target] - (codePos + 4));
+		int32_t rel8 = instructionOffsets[target] - (codePos + 2);
+		if (rel8 >= -128 && rel8 <= 127) {
+			emitByte(0x74);
+			emitByte(static_cast<uint8_t>(static_cast<int8_t>(rel8)));
+		} else {
+			emit(JZ);
+			emit32(instructionOffsets[target] - (codePos + 4));
+		}
 		//mark all registers as used
 		for (unsigned j = 0; j < RegistersCount; ++j) {
 			registerUsage[j] = i;
@@ -805,7 +887,7 @@ namespace randomx {
 	}
 
 	void JitCompilerX86::h_NOP(Instruction& instr, int i) {
-		emit(NOP1);
+		// 0-byte no-op; instructionOffsets[i] records codePos cleanly.
 	}
 
 #include "instruction_weights.hpp"

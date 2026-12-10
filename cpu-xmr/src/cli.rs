@@ -15,11 +15,15 @@ pub struct CliConfig {
     pub worker: Option<String>,
     pub password: String,
     pub threads: usize,
+    pub init_threads: usize,
     pub no_pin: bool,
     pub rx_mode: RxMode,
     pub use_hugepages: bool,
+    pub use_thp: bool,
     pub use_jit: bool,
     pub use_hard_aes: bool,
+    pub use_msr: bool,
+    pub profile: bool,
     pub api_bind: String,
     pub api_port: u16,
     pub report_interval_secs: u64,
@@ -38,11 +42,15 @@ impl fmt::Debug for CliConfig {
             .field("wallet", &self.wallet)
             .field("worker", &self.worker)
             .field("threads", &self.threads)
+            .field("init_threads", &self.init_threads)
             .field("no_pin", &self.no_pin)
             .field("rx_mode", &self.rx_mode)
             .field("use_hugepages", &self.use_hugepages)
+            .field("use_thp", &self.use_thp)
             .field("use_jit", &self.use_jit)
             .field("use_hard_aes", &self.use_hard_aes)
+            .field("use_msr", &self.use_msr)
+            .field("profile", &self.profile)
             .field("api_bind", &self.api_bind)
             .field("api_port", &self.api_port)
             .field("report_interval_secs", &self.report_interval_secs)
@@ -54,7 +62,7 @@ impl fmt::Debug for CliConfig {
 
 impl Default for CliConfig {
     fn default() -> Self {
-        let threads = std::thread::available_parallelism()
+        let total_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
@@ -66,12 +74,16 @@ impl Default for CliConfig {
             wallet: String::new(),
             worker: None,
             password: "x".to_string(),
-            threads,
+            threads: total_cpus,
+            init_threads: total_cpus,
             no_pin: false,
             rx_mode: RxMode::Auto,
             use_hugepages: true,
+            use_thp: true,
             use_jit: true,
             use_hard_aes: true,
+            use_msr: cfg!(target_os = "linux"),
+            profile: false,
             api_bind: "127.0.0.1".to_string(),
             api_port: 0,
             report_interval_secs: 60,
@@ -83,7 +95,7 @@ impl Default for CliConfig {
 
 pub fn print_help() {
     println!(
-        "xmr-miner-mango {} (Zero-DevFee Pure-Rust Control Plane + RandomX v1.2.3 JIT Engine)\n\
+        "xmr-miner-mango {} (Zero-DevFee Pure-Rust Control Plane + Optimized RandomX Engine)\n\
          \n\
          USAGE:\n\
            xmr-miner-mango [OPTIONS]\n\
@@ -100,12 +112,17 @@ pub fn print_help() {
            --worker <NAME>                 Optional worker / rig_id name\n\
            --password <PASS>               Pool password (default: x)\n\
            --threads <N>                   Mining thread count (default: CPU count)\n\
+           --init-threads <N>              Parallel dataset init threads (default: all CPUs)\n\
            --rx-mode <auto|fast|light>     RandomX memory mode (default: auto; >=2600 MiB avail => fast)\n\
-           --no-hugepages                  Disable large/huge page allocation for dataset/VM\n\
+           --no-hugepages                  Disable HugeTLB / Large Pages allocation\n\
+           --no-thp                        Disable Linux transparent hugepages (MADV_HUGEPAGE)\n\
            --no-jit                        Disable RandomX JIT compiler (fallback interpreter)\n\
-           --no-aes                        Disable hardware AES-NI acceleration\n\
+           --no-aes                        Disable hardware AES-NI / VAES acceleration\n\
            --no-pin                        Disable physical-core-first worker thread pinning\n\
-           --no-gpu --no-lock --no-msr     Accepted drop-in compatibility flags (no-op)\n\
+           --msr                           Enable Linux /dev/cpu/*/msr prefetcher tuning (default on Linux root)\n\
+           --no-msr                        Disable MSR prefetcher tuning\n\
+           --no-gpu --no-lock              Accepted drop-in compatibility flags (no-op)\n\
+           --profile                       Print 1-thread stage timing breakdown during --bench-rx\n\
            --api-bind <IP>                 HTTP status API bind IP (default: 127.0.0.1)\n\
            --api-port <PORT>               HTTP status API port (0 = disabled, default: 0)\n\
            --report-interval <SECS>        Hashrate log interval in seconds (default: 60)\n\
@@ -159,18 +176,30 @@ where
                 println!("{}", crate::MINER_USER_AGENT);
                 return Ok(ParseOutcome::ExitZero);
             }
-            "--rx-0" | "--randomx" | "--no-gpu" | "--no-lock" | "--no-msr" => {}
+            "--rx-0" | "--randomx" | "--no-gpu" | "--no-lock" => {}
+            "--msr" => {
+                cfg.use_msr = true;
+            }
+            "--no-msr" => {
+                cfg.use_msr = false;
+            }
             "--no-pin" => {
                 cfg.no_pin = true;
             }
             "--no-hugepages" => {
                 cfg.use_hugepages = false;
             }
+            "--no-thp" => {
+                cfg.use_thp = false;
+            }
             "--no-jit" => {
                 cfg.use_jit = false;
             }
             "--no-aes" => {
                 cfg.use_hard_aes = false;
+            }
+            "--profile" => {
+                cfg.profile = true;
             }
             "--rx-mode" => {
                 let v = next_val(&mut i, inline_val, "--rx-mode")?;
@@ -239,6 +268,19 @@ where
                     return Err("--threads must be >= 1".to_string());
                 }
                 cfg.threads = n;
+                if cfg.init_threads < n {
+                    cfg.init_threads = n;
+                }
+            }
+            "--init-threads" => {
+                let v = next_val(&mut i, inline_val, "--init-threads")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --init-threads '{v}'"))?;
+                if n == 0 {
+                    return Err("--init-threads must be >= 1".to_string());
+                }
+                cfg.init_threads = n;
             }
             "--api-bind" => {
                 cfg.api_bind = next_val(&mut i, inline_val, "--api-bind")?;
@@ -335,9 +377,13 @@ mod tests {
                 "krxABC/node1",
                 "--threads",
                 "4",
+                "--init-threads",
+                "8",
                 "--rx-mode",
                 "fast",
                 "--no-hugepages",
+                "--no-thp",
+                "--no-msr",
                 "--api-port",
                 "21550",
             ]
@@ -350,16 +396,23 @@ mod tests {
         };
         assert_eq!(cfg.rx_mode, RxMode::Fast);
         assert!(!cfg.use_hugepages);
+        assert!(!cfg.use_thp);
+        assert!(!cfg.use_msr);
         assert_eq!(cfg.threads, 4);
+        assert_eq!(cfg.init_threads, 8);
         assert_eq!(cfg.port, Some(8029));
 
-        let ParseOutcome::Run(b) =
-            parse_args(["--bench-rx", "8", "--rx-mode", "light"].into_iter().map(String::from))
-                .unwrap()
+        let ParseOutcome::Run(b) = parse_args(
+            ["--bench-rx", "8", "--rx-mode", "light", "--profile"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
         else {
             panic!("expected Run");
         };
         assert_eq!(b.bench_rx_secs, Some(8));
         assert_eq!(b.rx_mode, RxMode::Light);
+        assert!(b.profile);
     }
 }

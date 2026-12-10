@@ -48,6 +48,7 @@ namespace randomx {
 		void setCache(randomx_cache* cache) override;
 		void setDataset(randomx_dataset* dataset) override { }
 		void run(void* seed) override;
+		void profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs) override;
 
 		using CompiledVm<Allocator, softAes, secureJit>::mem;
 		using CompiledVm<Allocator, softAes, secureJit>::compiler;

@@ -27,6 +27,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "cpu.hpp"
+#include <cstdint>
 
 #if defined(_M_X64) || defined(__x86_64__)
 	#define HAVE_CPUID
@@ -48,19 +49,40 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace randomx {
 
-	Cpu::Cpu() : aes_(false), ssse3_(false), avx2_(false) {
+	static inline uint64_t read_xcr0(void) {
+#if defined(_MSC_VER)
+		return _xgetbv(0);
+#elif defined(__GNUC__) && (defined(_M_X64) || defined(__x86_64__))
+		uint32_t eax, edx;
+		__asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+		return ((uint64_t)edx << 32) | eax;
+#else
+		return 0;
+#endif
+	}
+
+	Cpu::Cpu() : aes_(false), ssse3_(false), avx2_(false), bmi2_(false), vaes_(false) {
 #ifdef HAVE_CPUID
 		int info[4];
 		cpuid(info, 0);
 		int nIds = info[0];
+		bool osxsave = false;
 		if (nIds >= 0x00000001) {
 			cpuid(info, 0x00000001);
 			ssse3_ = (info[2] & (1 << 9)) != 0;
 			aes_ = (info[2] & (1 << 25)) != 0;
+			osxsave = (info[2] & (1 << 27)) != 0;
+		}
+		bool os_avx = false;
+		if (osxsave) {
+			uint64_t xcr0 = read_xcr0();
+			os_avx = (xcr0 & 0x6) == 0x6;
 		}
 		if (nIds >= 0x00000007) {
 			cpuid(info, 0x00000007);
-			avx2_ = (info[1] & (1 << 5)) != 0;
+			avx2_ = os_avx && ((info[1] & (1 << 5)) != 0);
+			bmi2_ = (info[1] & (1 << 8)) != 0;
+			vaes_ = avx2_ && ((info[2] & (1 << 9)) != 0);
 		}
 #elif defined(__aarch64__)
 	#if defined(HWCAP_AES)

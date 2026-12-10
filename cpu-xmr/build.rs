@@ -40,7 +40,9 @@ fn main() {
     if is_msvc {
         cpp.flag("/std:c++14").flag("/EHsc");
     } else {
-        cpp.flag("-std=c++11");
+        cpp.flag("-std=c++11")
+            .flag("-funroll-loops")
+            .flag("-fomit-frame-pointer");
     }
 
     if is_x86_64 && !is_msvc {
@@ -83,8 +85,31 @@ fn main() {
     }
     cpp.compile("randomx_cpp");
 
-    // 2. ISA-isolated Argon2 kernels (SSSE3 & AVX2) on x86_64
+    // 2. ISA-isolated VAES (256-bit) & Argon2 kernels (SSSE3 & AVX2) on x86_64
     if is_x86_64 {
+        let mut vaes = cc::Build::new();
+        vaes.cpp(true)
+            .include(&rx_src)
+            .opt_level(3)
+            .warnings(false)
+            .file(rx_src.join("aes_hash_vaes.cpp"));
+        if is_msvc {
+            vaes.flag("/std:c++14").flag("/EHsc").flag("/arch:AVX2");
+        } else {
+            vaes.flag("-std=c++11")
+                .flag("-mavx2")
+                .flag("-mvaes")
+                .flag("-funroll-loops")
+                .flag("-fomit-frame-pointer");
+        }
+        if (is_windows && !is_msvc)
+            || is_musl
+            || env::var("XMR_STATIC_CXX").as_deref() == Ok("1")
+        {
+            vaes.cpp_link_stdlib(None);
+        }
+        vaes.compile("randomx_aes_vaes");
+
         let mut ssse3 = cc::Build::new();
         ssse3
             .include(&rx_src)
@@ -115,6 +140,9 @@ fn main() {
         .include(&rx_src)
         .opt_level(3)
         .warnings(false);
+    if !is_msvc {
+        c_base.flag("-funroll-loops").flag("-fomit-frame-pointer");
+    }
 
     let c_files = [
         "argon2_core.c",

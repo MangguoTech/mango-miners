@@ -36,7 +36,12 @@ namespace randomx {
 
 	template<size_t alignment>
 	void* AlignedAllocator<alignment>::allocMemory(size_t count) {
-		void *mem = rx_aligned_alloc(count, alignment);
+		void* mem;
+		if (count >= (2ULL << 20)) {
+			mem = allocAlignedVirtualMemory(count);
+		} else {
+			mem = rx_aligned_alloc(count, alignment);
+		}
 		if (mem == nullptr)
 			throw std::bad_alloc();
 		return mem;
@@ -44,7 +49,11 @@ namespace randomx {
 
 	template<size_t alignment>
 	void AlignedAllocator<alignment>::freeMemory(void* ptr, size_t count) {
-		rx_aligned_free(ptr);
+		if (count >= (2ULL << 20)) {
+			freeAlignedVirtualMemory(ptr, count);
+		} else {
+			rx_aligned_free(ptr);
+		}
 	}
 
 	template struct AlignedAllocator<CacheLineSize>;

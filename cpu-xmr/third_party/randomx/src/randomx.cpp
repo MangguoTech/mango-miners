@@ -34,7 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "vm_compiled_light.hpp"
 #include "blake2/blake2.h"
 #include "cpu.hpp"
+#include "virtual_memory.h"
 #include <cassert>
+#include <chrono>
 #include <limits>
 
 #if defined(__SSE__) || defined(__SSE2__) || (defined(_M_IX86_FP) && (_M_IX86_FP > 0))
@@ -427,5 +429,87 @@ extern "C" {
 		blake2b_update(&state, input, inputSize);
 		blake2b_update(&state, hash_in, RANDOMX_HASH_SIZE);
 		blake2b_final(&state, com_out, RANDOMX_HASH_SIZE);
+	}
+
+	void randomx_set_thp_enabled(int enabled) {
+		rx_set_thp_enabled(enabled);
+	}
+
+	const char* randomx_get_dataset_tier(const randomx_dataset* dataset) {
+		if (dataset == nullptr) return "None";
+		return rx_lookup_memory_tier(dataset->memory);
+	}
+
+	const char* randomx_get_vm_scratchpad_tier(const randomx_vm* machine) {
+		if (machine == nullptr) return "None";
+		return rx_lookup_memory_tier(const_cast<randomx_vm*>(machine)->getScratchpad());
+	}
+
+	int randomx_cpu_has_bmi2(void) {
+		static const bool b = randomx::Cpu().hasBmi2();
+		return b ? 1 : 0;
+	}
+
+	int randomx_cpu_has_vaes(void) {
+		static const bool v = randomx::Cpu().hasVaes();
+		return v ? 1 : 0;
+	}
+
+	void randomx_profile_vm(randomx_vm* machine, int iters, randomx_profile_stats* out) {
+		if (!machine || !out || iters <= 0) return;
+		alignas(16) uint8_t input[76] = { 0 };
+		alignas(16) uint8_t output[RANDOMX_HASH_SIZE];
+
+		uint64_t aesNs = 0, compileNs = 0, execNs = 0, blakeNs = 0;
+
+		auto startAll = std::chrono::steady_clock::now();
+		{
+			auto t0 = std::chrono::steady_clock::now();
+			blake2b(machine->tempHash, sizeof(machine->tempHash), input, sizeof(input), nullptr, 0);
+			auto t1 = std::chrono::steady_clock::now();
+			blakeNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+
+			auto t2 = std::chrono::steady_clock::now();
+			machine->initScratchpad(machine->tempHash);
+			auto t3 = std::chrono::steady_clock::now();
+			aesNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
+		}
+
+		for (int it = 0; it < iters; ++it) {
+			machine->resetRoundingMode();
+			for (int chain = 0; chain < RANDOMX_PROGRAM_COUNT - 1; ++chain) {
+				uint64_t cNs = 0, eNs = 0;
+				machine->profileRun(machine->tempHash, &cNs, &eNs);
+				compileNs += cNs;
+				execNs += eNs;
+
+				auto t0 = std::chrono::steady_clock::now();
+				blake2b(machine->tempHash, sizeof(machine->tempHash), machine->getRegisterFile(), sizeof(randomx::RegisterFile), nullptr, 0);
+				auto t1 = std::chrono::steady_clock::now();
+				blakeNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+			}
+			uint64_t cNs = 0, eNs = 0;
+			machine->profileRun(machine->tempHash, &cNs, &eNs);
+			compileNs += cNs;
+			execNs += eNs;
+
+			input[39] = (uint8_t)it;
+			auto t0 = std::chrono::steady_clock::now();
+			blake2b(machine->tempHash, sizeof(machine->tempHash), input, sizeof(input), nullptr, 0);
+			auto t1 = std::chrono::steady_clock::now();
+			blakeNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+
+			auto t2 = std::chrono::steady_clock::now();
+			machine->hashAndFill(output, RANDOMX_HASH_SIZE, machine->tempHash);
+			auto t3 = std::chrono::steady_clock::now();
+			aesNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
+		}
+		auto endAll = std::chrono::steady_clock::now();
+		double d = (double)iters;
+		out->aes_us_per_hash = (double)aesNs / (1000.0 * d);
+		out->compile_us_per_hash = (double)compileNs / (1000.0 * d);
+		out->exec_us_per_hash = (double)execNs / (1000.0 * d);
+		out->blake2b_us_per_hash = (double)blakeNs / (1000.0 * d);
+		out->total_us_per_hash = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(endAll - startAll).count() / (1000.0 * d);
 	}
 }

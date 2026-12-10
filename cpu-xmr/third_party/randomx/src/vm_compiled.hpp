@@ -52,6 +52,7 @@ namespace randomx {
 		CompiledVm();
 		void setDataset(randomx_dataset* dataset) override;
 		void run(void* seed) override;
+		void profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs) override;
 
 		using VmBase<Allocator, softAes>::mem;
 		using VmBase<Allocator, softAes>::program;

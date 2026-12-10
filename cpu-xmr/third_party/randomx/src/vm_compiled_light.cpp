@@ -26,6 +26,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+#include <chrono>
 #include "vm_compiled_light.hpp"
 #include "common.hpp"
 #include <stdexcept>
@@ -57,6 +58,25 @@ namespace randomx {
 			compiler.enableExecution();
 		}
 		CompiledVm<Allocator, softAes, secureJit>::execute();
+	}
+
+	template<class Allocator, bool softAes, bool secureJit>
+	void CompiledLightVm<Allocator, softAes, secureJit>::profileRun(void* seed, uint64_t* compileNs, uint64_t* execNs) {
+		auto t0 = std::chrono::steady_clock::now();
+		VmBase<Allocator, softAes>::generateProgram(seed);
+		randomx_vm::initialize();
+		if (secureJit) {
+			compiler.enableWriting();
+		}
+		compiler.generateProgramLight(program, config, datasetOffset);
+		if (secureJit) {
+			compiler.enableExecution();
+		}
+		auto t1 = std::chrono::steady_clock::now();
+		CompiledVm<Allocator, softAes, secureJit>::execute();
+		auto t2 = std::chrono::steady_clock::now();
+		*compileNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+		*execNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
 	}
 
 	template class CompiledLightVm<AlignedAllocator<CacheLineSize>, false, false>;

@@ -271,6 +271,21 @@ RANDOMX_EXPORT void randomx_calculate_hash_last(randomx_vm* machine, void* outpu
 */
 RANDOMX_EXPORT void randomx_calculate_commitment(const void* input, size_t inputSize, const void* hash_in, void* com_out);
 
+typedef struct {
+  double aes_us_per_hash;
+  double compile_us_per_hash;
+  double exec_us_per_hash;
+  double blake2b_us_per_hash;
+  double total_us_per_hash;
+} randomx_profile_stats;
+
+RANDOMX_EXPORT void randomx_set_thp_enabled(int enabled);
+RANDOMX_EXPORT const char* randomx_get_dataset_tier(const randomx_dataset* dataset);
+RANDOMX_EXPORT const char* randomx_get_vm_scratchpad_tier(const randomx_vm* machine);
+RANDOMX_EXPORT int randomx_cpu_has_bmi2(void);
+RANDOMX_EXPORT int randomx_cpu_has_vaes(void);
+RANDOMX_EXPORT void randomx_profile_vm(randomx_vm* machine, int iters, randomx_profile_stats* out);
+
 #if defined(__cplusplus)
 }
 #endif

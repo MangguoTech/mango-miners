@@ -44,8 +44,30 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
+#endif
+#ifndef MAP_HUGETLB
+#define MAP_HUGETLB 0x40000
+#endif
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB (21U << MAP_HUGE_SHIFT)
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB (30U << MAP_HUGE_SHIFT)
+#endif
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
+#ifndef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
 #endif
 #define PAGE_READONLY PROT_READ
 #define PAGE_READWRITE (PROT_READ | PROT_WRITE)
@@ -53,7 +75,80 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define PAGE_EXECUTE_READWRITE (PROT_READ | PROT_WRITE | PROT_EXEC)
 #endif
 
+#include <stdint.h>
 #include "virtual_memory.h"
+
+static volatile int g_rx_thp_enabled = 1;
+
+void rx_set_thp_enabled(int enabled) {
+	g_rx_thp_enabled = enabled ? 1 : 0;
+}
+
+typedef struct {
+	const void* ptr;
+	size_t len;
+	int is_mmap;
+	const char* tier;
+} RxMemRec;
+
+#define RX_MAX_MEM_RECS 512
+static RxMemRec g_mem_recs[RX_MAX_MEM_RECS];
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+static SRWLOCK g_mem_lock = SRWLOCK_INIT;
+#define RX_LOCK() AcquireSRWLockExclusive(&g_mem_lock)
+#define RX_UNLOCK() ReleaseSRWLockExclusive(&g_mem_lock)
+#else
+static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+#define RX_LOCK() pthread_mutex_lock(&g_mem_lock)
+#define RX_UNLOCK() pthread_mutex_unlock(&g_mem_lock)
+#endif
+
+static void record_mem(const void* ptr, size_t len, int is_mmap, const char* tier) {
+	if (!ptr) return;
+	RX_LOCK();
+	for (int i = 0; i < RX_MAX_MEM_RECS; ++i) {
+		if (g_mem_recs[i].ptr == NULL || g_mem_recs[i].ptr == ptr) {
+			g_mem_recs[i].ptr = ptr;
+			g_mem_recs[i].len = len;
+			g_mem_recs[i].is_mmap = is_mmap;
+			g_mem_recs[i].tier = tier;
+			break;
+		}
+	}
+	RX_UNLOCK();
+}
+
+static size_t pop_mem_len(const void* ptr, size_t fallback) {
+	size_t out = fallback;
+	if (!ptr) return out;
+	RX_LOCK();
+	for (int i = 0; i < RX_MAX_MEM_RECS; ++i) {
+		if (g_mem_recs[i].ptr == ptr) {
+			out = g_mem_recs[i].len;
+			g_mem_recs[i].ptr = NULL;
+			g_mem_recs[i].len = 0;
+			g_mem_recs[i].tier = NULL;
+			break;
+		}
+	}
+	RX_UNLOCK();
+	return out;
+}
+
+const char* rx_lookup_memory_tier(const void* ptr) {
+	const char* res = "Unknown";
+	if (!ptr) return "None";
+	RX_LOCK();
+	for (int i = 0; i < RX_MAX_MEM_RECS; ++i) {
+		if (g_mem_recs[i].ptr == ptr && g_mem_recs[i].tier != NULL) {
+			res = g_mem_recs[i].tier;
+			break;
+		}
+	}
+	RX_UNLOCK();
+	return res;
+}
 
 #if defined(USE_PTHREAD_JIT_WP) && defined(MAC_OS_VERSION_11_0) \
 	&& MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_11_0
@@ -203,38 +298,140 @@ void setPagesRWX(void* ptr, size_t bytes) {
 	pageProtect(ptr, bytes, PAGE_EXECUTE_READWRITE, &errfunc);
 }
 
-void* allocLargePagesMemory(size_t bytes) {
-	void* mem;
-	char *errfunc;
+#if !defined(_WIN32) && !defined(__CYGWIN__) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+static size_t read_free_1gb_hugepages(void) {
+	FILE* f = fopen("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages", "r");
+	if (!f) return 0;
+	unsigned long val = 0;
+	if (fscanf(f, "%lu", &val) != 1) val = 0;
+	fclose(f);
+	return (size_t)val;
+}
+#endif
+
 #if defined(_WIN32) || defined(__CYGWIN__)
-	if (setPrivilege("SeLockMemoryPrivilege", 1, &errfunc))
+static int g_lock_priv_attempted = 0;
+static int g_lock_priv_ok = 0;
+#endif
+
+void* allocLargePagesMemory(size_t bytes) {
+	void* mem = NULL;
+	char *errfunc = NULL;
+#if defined(_WIN32) || defined(__CYGWIN__)
+	if (!g_lock_priv_attempted) {
+		g_lock_priv_attempted = 1;
+		g_lock_priv_ok = (setPrivilege("SeLockMemoryPrivilege", 1, &errfunc) == 0) ? 1 : 0;
+	}
+	if (!g_lock_priv_ok)
 		return NULL;
 	size_t pageMinimum = GetLargePageMinimum();
 	if (!pageMinimum) {
 		errfunc = "No large pages";
 		return NULL;
 	}
-	mem = VirtualAlloc(NULL, alignSize(bytes, pageMinimum), MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+	size_t aligned = alignSize(bytes, pageMinimum);
+	mem = VirtualAlloc(NULL, aligned, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+	if (mem != NULL) {
+		record_mem(mem, aligned, 0, "WinLargePage");
+	}
 #else
 #ifdef __APPLE__
 	mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, VM_FLAGS_SUPERPAGE_SIZE_2MB, 0);
+	if (mem == MAP_FAILED) mem = NULL;
+	if (mem) record_mem(mem, bytes, 1, "MacSuperpage");
 #elif defined(__FreeBSD__)
 	mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_ALIGNED_SUPER, -1, 0);
+	if (mem == MAP_FAILED) mem = NULL;
+	if (mem) record_mem(mem, bytes, 1, "BsdSuperpage");
 #elif defined(__OpenBSD__) || defined(__NetBSD__)
-	mem = MAP_FAILED; // OpenBSD does not support huge pages
+	mem = NULL;
 #else
-	mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
-#endif
-	if (mem == MAP_FAILED)
+	const size_t one_gb = (size_t)1ULL << 30;
+	const size_t two_mb = (size_t)2ULL << 20;
+	if (bytes >= one_gb) {
+		size_t needed_1gb = (bytes + one_gb - 1) / one_gb;
+		if (read_free_1gb_hugepages() >= needed_1gb) {
+			size_t len_1gb = needed_1gb * one_gb;
+			void* p1g = mmap(NULL, len_1gb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB | MAP_POPULATE, -1, 0);
+			if (p1g != MAP_FAILED) {
+				record_mem(p1g, len_1gb, 1, "1GB-HugeTLB");
+				return p1g;
+			}
+		}
+	}
+	size_t len_2mb = ((bytes + two_mb - 1) / two_mb) * two_mb;
+	mem = mmap(NULL, len_2mb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB | MAP_POPULATE, -1, 0);
+	if (mem == MAP_FAILED) {
 		mem = NULL;
+	} else {
+		record_mem(mem, len_2mb, 1, "2MB-HugeTLB");
+	}
+#endif
 #endif
 	return mem;
 }
 
-void freePagedMemory(void* ptr, size_t bytes) {
+void* allocAlignedVirtualMemory(size_t bytes) {
+	if (bytes == 0) return NULL;
 #if defined(_WIN32) || defined(__CYGWIN__)
+	void* mem = VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (mem) {
+		record_mem(mem, bytes, 0, "4KB-VirtualAlloc");
+	}
+	return mem;
+#else
+	const size_t two_mb = (size_t)2ULL << 20;
+	size_t aligned_len = ((bytes + two_mb - 1) / two_mb) * two_mb;
+	size_t over_len = aligned_len + two_mb;
+	void* raw = mmap(NULL, over_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (raw == MAP_FAILED) {
+		return NULL;
+	}
+	uintptr_t raw_addr = (uintptr_t)raw;
+	uintptr_t aligned_addr = (raw_addr + two_mb - 1) & ~((uintptr_t)two_mb - 1);
+	size_t head = (size_t)(aligned_addr - raw_addr);
+	size_t tail = over_len - head - aligned_len;
+	if (head > 0) munmap(raw, head);
+	if (tail > 0) munmap((void*)(aligned_addr + aligned_len), tail);
+
+	void* mem = (void*)aligned_addr;
+	const char* tier = "4KB-MMap";
+#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+	if (g_rx_thp_enabled) {
+		if (madvise(mem, aligned_len, MADV_HUGEPAGE) == 0) {
+			tier = "2MB-THP";
+		}
+		volatile unsigned char* vbase = (volatile unsigned char*)mem;
+		for (size_t off = 0; off < aligned_len; off += two_mb) {
+			vbase[off] = 0;
+		}
+	} else {
+		madvise(mem, aligned_len, MADV_NOHUGEPAGE);
+	}
+#endif
+	record_mem(mem, aligned_len, 1, tier);
+	return mem;
+#endif
+}
+
+void freeAlignedVirtualMemory(void* ptr, size_t bytes) {
+	if (!ptr) return;
+#if defined(_WIN32) || defined(__CYGWIN__)
+	pop_mem_len(ptr, bytes);
 	VirtualFree(ptr, 0, MEM_RELEASE);
 #else
-	munmap(ptr, bytes);
+	size_t actual = pop_mem_len(ptr, bytes);
+	munmap(ptr, actual);
+#endif
+}
+
+void freePagedMemory(void* ptr, size_t bytes) {
+	if (!ptr) return;
+#if defined(_WIN32) || defined(__CYGWIN__)
+	pop_mem_len(ptr, bytes);
+	VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+	size_t actual = pop_mem_len(ptr, bytes);
+	munmap(ptr, actual);
 #endif
 }

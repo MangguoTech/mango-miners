@@ -1,6 +1,6 @@
 [package]
 name = "xmr-miner-mango"
-version = "0.1.0-mango"
+version = "0.2.0-mango"
 edition = "2021"
 build = "build.rs"
 

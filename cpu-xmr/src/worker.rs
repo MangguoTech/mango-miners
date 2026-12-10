@@ -1,4 +1,4 @@
-//! Multi-thread RandomX mining workers and `--bench-rx` offline throughput profiler.
+//! Multi-thread RandomX mining workers and `--bench-rx` offline throughput + stage profiler.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -6,7 +6,11 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use crate::affinity::{discover_ordered_cpus, pin_current_thread};
-use crate::randomx::{available_ram_mib, RxEngine, RxRuntimeOptions, RANDOMX_HASH_SIZE};
+use crate::msr::apply_randomx_msr;
+use crate::randomx::{
+    available_ram_mib, cpu_has_bmi2, cpu_has_vaes, ProcessMemStats, RxEngine, RxRuntimeOptions,
+    RANDOMX_HASH_SIZE,
+};
 use crate::stratum::{MiningJob, ShareSubmission, SharedMinerState};
 use crate::target::{
     encode_nonce32, format_nonce32_hex, hex_encode_lower, write_nonce_at_39,
@@ -15,38 +19,51 @@ use crate::target::{
 /// Offline multi-thread RandomX benchmark (`--bench-rx [SECS]`).
 pub fn run_bench_rx(
     threads: usize,
+    init_threads: usize,
     opts: RxRuntimeOptions,
     no_pin: bool,
+    use_msr: bool,
+    run_profile: bool,
     secs: u64,
 ) -> Result<(), String> {
     let avail_before = available_ram_mib();
     println!(
-        "=== xmr-miner-mango --bench-rx ===\n\
-         Mode: {} | Threads: {} | HugePages: {} | JIT: {} | AES-NI: {} | Duration: {}s | AvailRAM(before): {:?} MiB",
+        "=== xmr-miner-mango {} --bench-rx ===\n\
+         Mode: {} | Threads: {} (init={}) | HugePages: {} | THP: {} | JIT: {} | AES: {} | BMI2: {} | VAES: {} | Duration: {}s | AvailRAM(before): {:?} MiB",
+        crate::MINER_VERSION,
         opts.mode.as_str(),
         threads,
+        init_threads,
         opts.use_hugepages,
+        opts.use_thp,
         opts.use_jit,
         opts.use_hard_aes,
+        cpu_has_bmi2(),
+        cpu_has_vaes(),
         secs,
         avail_before
     );
-
-    let engine = RxEngine::new(opts, threads);
-    let seed = [0x42u8; 32];
-    let (_ep, summary, _arch, _) = engine.ensure_seed(&seed)?;
-    let avail_after = available_ram_mib();
-    println!("[INIT] Engine: {summary} | AvailRAM(after): {:?} MiB", avail_after);
 
     let ordered_cpus = if no_pin {
         None
     } else {
         discover_ordered_cpus().ok().filter(|v| !v.is_empty())
     };
-    if let Some(ref cpus) = ordered_cpus {
-        let mapped: Vec<usize> = (0..threads).map(|i| cpus[i % cpus.len()]).collect();
-        println!("[CPU] Pinning benchmark threads physical-first: {mapped:?}");
+    let bench_cpus: Vec<usize> = match ordered_cpus {
+        Some(ref cpus) => (0..threads).map(|i| cpus[i % cpus.len()]).collect(),
+        None => (0..threads).collect(),
+    };
+    if ordered_cpus.is_some() {
+        println!("[CPU] Pinning benchmark threads physical-first: {bench_cpus:?}");
     }
+
+    let _msr_guard = apply_randomx_msr(use_msr, &bench_cpus);
+
+    let engine = RxEngine::new(opts, init_threads);
+    let seed = [0x42u8; 32];
+    let (_ep, summary, _arch, _) = engine.ensure_seed(&seed)?;
+    let avail_after = available_ram_mib();
+    println!("[INIT] Engine: {summary} | AvailRAM(after): {:?} MiB", avail_after);
 
     let start_barrier = Arc::new(Barrier::new(threads + 1));
     let end_barrier = Arc::new(Barrier::new(threads + 1));
@@ -54,6 +71,7 @@ pub fn run_bench_rx(
     let measuring_flag = Arc::new(AtomicUsize::new(0));
     let hash_counter = Arc::new(AtomicU64::new(0));
     let lp_vm_count = Arc::new(AtomicUsize::new(0));
+    let (tier_tx, tier_rx) = mpsc::channel::<String>();
 
     let mut handles = Vec::with_capacity(threads);
     for tid_idx in 0..threads {
@@ -67,6 +85,7 @@ pub fn run_bench_rx(
         let measuring = Arc::clone(&measuring_flag);
         let counter = Arc::clone(&hash_counter);
         let lp_cnt = Arc::clone(&lp_vm_count);
+        let t_tx = tier_tx.clone();
 
         let h = std::thread::Builder::new()
             .name(format!("rx-bench-{}", tid_idx + 1))
@@ -78,6 +97,8 @@ pub fn run_bench_rx(
                 if vm.large_pages_vm {
                     lp_cnt.fetch_add(1, Ordering::Relaxed);
                 }
+                let _ = t_tx.send(vm.scratchpad_tier.clone());
+                drop(t_tx);
 
                 let mut blob = [0x5Au8; 76];
                 let mut nonce_ctr = 1u32;
@@ -115,6 +136,7 @@ pub fn run_bench_rx(
             .map_err(|e| format!("failed to spawn bench thread: {e}"))?;
         handles.push(h);
     }
+    drop(tier_tx);
 
     start_barrier.wait();
     std::thread::sleep(Duration::from_secs(2));
@@ -124,6 +146,7 @@ pub fn run_bench_rx(
     std::thread::sleep(Duration::from_secs(secs));
     measuring_flag.store(0, Ordering::Release);
     let elapsed = t0.elapsed().as_secs_f64();
+    let mem_active = ProcessMemStats::sample();
     stop_flag.store(1, Ordering::Release);
     end_barrier.wait();
 
@@ -132,14 +155,41 @@ pub fn run_bench_rx(
             .map_err(|_| "bench thread panicked".to_string())??;
     }
 
+    let vm_tiers: Vec<String> = tier_rx.into_iter().collect();
+    let sample_vm_tier = vm_tiers.first().map(|s| s.as_str()).unwrap_or("Unknown");
     let hashes = hash_counter.load(Ordering::Acquire);
     let total_hs = (hashes as f64) / elapsed.max(0.001);
     let per_thread = total_hs / (threads as f64);
     println!(
-        "[RESULT] Hashes: {hashes} in {elapsed:.2}s | Total: {total_hs:.2} H/s | Per-Thread: {per_thread:.2} H/s | VM_HugePages: {}/{}",
+        "[RESULT] Hashes: {hashes} in {elapsed:.2}s | Total: {total_hs:.2} H/s | Per-Thread: {per_thread:.2} H/s | VM_HP: {}/{} (tier={}) | Mem: {}",
         lp_vm_count.load(Ordering::Relaxed),
-        threads
+        threads,
+        sample_vm_tier,
+        mem_active.format_compact()
     );
+
+    if run_profile {
+        if let Some(cpu0) = ordered_cpus.as_ref().and_then(|c| c.first().copied()) {
+            let _ = pin_current_thread(cpu0);
+        }
+        let mut pvm = engine.create_vm()?;
+        let _ = pvm.profile(20); // short JIT/cache warmup
+        let stats = pvm.profile(200);
+        let pct = |x: f64| if stats.total_us_per_hash > 0.0 { 100.0 * x / stats.total_us_per_hash } else { 0.0 };
+        println!(
+            "[PROFILE 1T x200] total={:.1} us/h ({:.2} H/s) | exec={:.1} us ({:.1}%) | jit={:.1} us ({:.1}%) | aes={:.1} us ({:.1}%) | blake2b={:.1} us ({:.1}%)",
+            stats.total_us_per_hash,
+            if stats.total_us_per_hash > 0.0 { 1_000_000.0 / stats.total_us_per_hash } else { 0.0 },
+            stats.exec_us_per_hash,
+            pct(stats.exec_us_per_hash),
+            stats.compile_us_per_hash,
+            pct(stats.compile_us_per_hash),
+            stats.aes_us_per_hash,
+            pct(stats.aes_us_per_hash),
+            stats.blake2b_us_per_hash,
+            pct(stats.blake2b_us_per_hash),
+        );
+    }
 
     Ok(())
 }
@@ -151,7 +201,7 @@ pub fn spawn_workers(
     rx_engine: Arc<RxEngine>,
     shared: Arc<SharedMinerState>,
     submit_tx: Sender<ShareSubmission>,
-) -> Result<Vec<std::thread::JoinHandle<()>>, String> {
+) -> Result<(Vec<usize>, Vec<std::thread::JoinHandle<()>>), String> {
     let ordered_cpus = if no_pin {
         println!("[CPU] Worker thread pinning disabled (--no-pin)");
         None
@@ -171,12 +221,16 @@ pub fn spawn_workers(
 
     let (pin_tx, pin_rx) = mpsc::channel::<(usize, Result<usize, String>)>();
     let mut handles = Vec::with_capacity(threads);
+    let mut mapped_cpus = Vec::with_capacity(threads);
 
     for tid_idx in 0..threads {
         let tid = tid_idx + 1;
         let target_cpu = ordered_cpus
             .as_ref()
             .map(|cpus| cpus[tid_idx % cpus.len()]);
+        if let Some(c) = target_cpu {
+            mapped_cpus.push(c);
+        }
         let pin_report_tx = pin_tx.clone();
         let eng = Arc::clone(&rx_engine);
         let s = Arc::clone(&shared);
@@ -229,7 +283,15 @@ pub fn spawn_workers(
                         }
                         match vm_opt.as_mut() {
                             None => match eng.create_vm() {
-                                Ok(vm) => vm_opt = Some(vm),
+                                Ok(vm) => {
+                                    if tid == 1 {
+                                        println!(
+                                            "[RX] Worker-1 scratchpad tier: {} (hp={})",
+                                            vm.scratchpad_tier, vm.large_pages_vm
+                                        );
+                                    }
+                                    vm_opt = Some(vm);
+                                }
                                 Err(e) => {
                                     eprintln!("[RX] Worker {tid} VM create failed: {e}");
                                     std::thread::sleep(Duration::from_secs(1));
@@ -326,5 +388,5 @@ pub fn spawn_workers(
         }
     }
 
-    Ok(handles)
+    Ok((mapped_cpus, handles))
 }
